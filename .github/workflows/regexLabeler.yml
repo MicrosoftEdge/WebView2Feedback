@@ -4,7 +4,6 @@ on:
     types: [opened, edited]
 
 permissions:
-  id-token: write
   issues: write
   contents: read
 
@@ -28,33 +27,3 @@ jobs:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         assignees: ambikakunnath
         includeLabels: regression
-
-    # Check if the issue now has the regression label (added by labeler above)
-    - name: Check for regression label
-      id: check_regression
-      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
-      with:
-        script: |
-          const labels = await github.rest.issues.listLabelsOnIssue({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.issue.number
-          });
-          const hasRegression = labels.data.some(l => l.name === 'regression');
-          core.setOutput('has_regression', hasRegression.toString());
-
-    # Sync regression issues to ADO directly (syncAdo.yml won't trigger from workflow-added labels)
-    - name: Sync regression to ADO
-      if: steps.check_regression.outputs.has_regression == 'true'
-      uses: Navdeep-ss/github-actions-issue-to-work-item@2220c6a44723f6e46a9bccded3e2c68452867d96 # master
-      env:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        ado_sync_function_url: ${{ secrets.ADO_SYNC_FUNCTION_URL }}
-      with:
-        label: 'regression'
-        ado_organization: 'microsoft'
-        ado_project: 'Edge'
-        ado_area_path: 'Edge\Web Experience\WebView2'
-        ado_tags: 'WV2SupportAutoFile'
-        ado_gh_closed_tag: 'WV2_GitHub_Closed'
-        update_issue_body: 'false'
