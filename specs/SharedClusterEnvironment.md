@@ -14,41 +14,17 @@ host's options disagree with the existing set,
 it only finds out after it has already attempted to create the environment, and the
 failure surfaces as a generic create error.
 
-We want a first-class, *explicit* way for a set of cooperating host applications to
-opt into one shared WebView2 environment—a "cluster"—and to agree on the shared
-options up front. Cooperating host applications trust one
-another and agree on a shared `ClusterName` in advance; sharing is by convention, and
-the WebView2 Runtime does not restrict which applications may join a cluster.
-
-Cluster environments are intended for well coordinated applications that agree on the
-cluster name and options in advance, or that read the current options with
-`GetCoreWebView2ClusterEnvironmentOptions` before joining. They are not intended for
-loosely coupled applications that share a WebView2 environment without that
-coordination.
-
-This spec proposes a symmetric create-or-join model and a companion operation that reads a
-cluster's options:
-
-- Every host calls the same symmetric `CreateOrJoinCoreWebView2ClusterEnvironment` with
-  its full desired options. The **first** host to establish a cluster with a given
-  `ClusterName` determines the cluster's options. A later host that passes
-  matching options attaches to the running cluster; a host that passes different
-  options receives a completion status of
-  `COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS_OPTIONS_MISMATCH`.
-- A separate `GetCoreWebView2ClusterEnvironmentOptions` reads the cluster's options
-  for a `ClusterName` without launching the shared browser process, so a host can read a
-  cluster's current options before the host calls the create-or-join operation.
-
-Sharing intent is expressed by a `ClusterName` (a stable rendezvous name that all
-cooperating hosts agree on). The mapping from `ClusterName` to on-disk user data folder is a
-fixed function, so the same `ClusterName` always resolves to the same folder.
+The cluster APIs let cooperating apps agree on browser options before they
+share a process. The cluster owner signs a separate manifest for each approved
+app. Any approved app can start the cluster or join it while it is running.
 
 # Description
 
-A **cluster environment** is a WebView2 environment that a group of cooperating
-host applications deliberately share, identified by a well-known `ClusterName` string that
-those hosts agree on out of band. All hosts that establish a cluster with the same
-`ClusterName` run inside one shared browser process and one on-disk user data folder.
+A **cluster environment** lets approved apps share one browser process and
+one user data folder. The owner's Publisher ID and the case-insensitive
+`clusterName` **inside the signed manifest** identify the cluster. The `member`
+field identifies the individual app, so each app passes a different manifest
+for the same cluster.
 
 Cluster environments are supported for standard desktop host processes: non-sandboxed,
 non-containerized applications running at medium or high integrity level. For an
@@ -65,14 +41,9 @@ standard WebView2 versioning guidance and fall back to a private environment whe
 is absent.
 
 Unlike `CreateCoreWebView2EnvironmentWithOptions`, you do **not** pass a user data
-folder. The runtime derives the folder from the `ClusterName`, so every host that uses
-the same `ClusterName` resolves to the same on-disk location. `ClusterName` comparison is
-case-insensitive, so `ClusterName` values that differ only in case refer to the same cluster.
-A different `ClusterName` gives a different cluster, with its own folder and its own
-browser process.
-The folder is created under a per-user cluster root,
-`%LOCALAPPDATA%\Microsoft\WebView2Clusters\<ClusterName>`, with the `ClusterName` as the leaf folder
-name (this is why the `ClusterName` must be a valid folder name). A cluster occupies its own
+folder. WebView2 derives the folder from the owner and cluster name under
+`%LOCALAPPDATA%\Microsoft\WebView2Clusters`. Different Publisher IDs select
+different folders even when the cluster names match. A cluster occupies its own
 user data folder namespace: folders under this root are reachable only through the
 cluster API. Even if a caller passes a cluster folder path explicitly to
 `CreateCoreWebView2EnvironmentWithOptions`, that call is rejected and does not join the
@@ -90,11 +61,11 @@ exposes only a subset of the environment options.
 
 The recommended usage pattern is **"Get, then create or join"**:
 
-1. Call `GetCoreWebView2ClusterEnvironmentOptions(clusterName)` to see what options, if any,
+1. Call `GetCoreWebView2ClusterEnvironmentOptions(signedManifest, &options)` to see what options, if any,
    the cluster already uses. This does not launch the shared browser process.
 2. If a cluster already exists, reuse its options and attach to it. If none exists
    yet, provide your own options, which become the cluster's options.
-3. Call `CreateOrJoinCoreWebView2ClusterEnvironment` with the chosen options. You either
+3. Call `CreateOrJoinCoreWebView2ClusterEnvironment` with the same manifest and the chosen options. You either
    establish the cluster or attach to one with matching options.
 
 `Get` is only a hint: another host can establish a cluster with different options
@@ -112,37 +83,16 @@ environment created with its own user data folder through
 the cluster.
 
 Options **match** when every option on `ICoreWebView2ClusterEnvironmentOptions`
-except `ClusterName` is equal: each scalar and boolean option is equal, `AdditionalBrowserArguments`
+is equal: each scalar and boolean option is equal, `AdditionalBrowserArguments`
 is the same string (compared exactly, with no normalization of whitespace or switch
 order), and the custom scheme registrations are the same in the same order. The
 release-channel options (`ReleaseChannels` and `ChannelSearchKind`) are part of this
 comparison, so a host requesting a different channel than the running cluster receives
-a mismatch. `ClusterName` identifies the cluster and is not part of this comparison.
-
-Profile isolation in a cluster is **anti-misuse, not a security boundary**. When
-`PerHostProfileIsolation` is TRUE (the default), the Edge browser profile names used
-within the cluster's shared user data folder are namespaced per host application, so
-two different host applications that use the same profile name do not accidentally end
-up sharing one profile. Here a "host application" is identified by its main executable
-file name (the same host identity WebView2 already derives to distinguish apps),
-compared case-insensitively. This is not a security boundary: it does not encrypt
-profile data or apply access control lists to it, the host identity is not
-authenticated, and applications that run from an executable with the same file name, or
-that deliberately use the same host identity and profile name, can still share a
-profile. Do not rely on it to isolate mutually distrusting code.
+a mismatch. The per-app manifest is not a shared option.
 
 Because a cluster shares one browser process, environment-wide process diagnostics
 can expose frame names and last-committed URLs for frames owned by other hosts in the
 cluster. Cluster members must trust one another with this metadata.
-
-Joining a cluster is controlled only by the `ClusterName`. In this initial version there is no
-authentication or admission control: any process running as the same user that supplies
-a matching `ClusterName` (and resolves the same runtime) attaches to the cluster, and matching
-`ClusterName` values are the only requirement to join. The runtime does not verify the identity
-of the joining host. Treat the `ClusterName` as a shared capability agreed among cooperating
-hosts, and do not use a cluster to share data across trust boundaries. The `ClusterName`
-is not a security boundary: cluster folders can be enumerated under the per-user cluster
-root, so choosing a less predictable name does not provide a meaningful security benefit.
 
 A cluster is scoped to a single user and a single logon session: its user data folder
 lives under the user's profile, and its coordination objects live in the per-session
@@ -155,19 +105,116 @@ elevation among hosts is not supported and is not guaranteed to fail cleanly. Th
 mirrors the existing guidance against sharing a single user data folder across
 elevation with `CreateCoreWebView2EnvironmentWithOptions`.
 
+# Admission with signed manifests
+
+The owner uses a code-signing certificate to approve each app individually.
+Even if you reuse the options returned by `GetCoreWebView2ClusterEnvironmentOptions`,
+you must pass your app's own `signedManifest` to create or join the cluster.
+The returned options don't include a manifest or grant admission.
+
+For example, Contoso signs one manifest for Mail and another for Calendar.
+Both specify Contoso's Publisher ID and the cluster name `Productivity`, but
+each names a different app as the approved member. If Mail starts the cluster,
+Calendar can join it using its own manifest and matching browser options.
+
+To add Tasks later, Contoso signs a third manifest for the same cluster and
+ships it with Tasks. Mail and Calendar don't need an update because each
+manifest identifies just one member, not the full list of approved apps.
+
+## What you ship with each app
+
+Ship one signed manifest per approved app. It is not a secret and does not
+contain the signing key. WebView2 checks that the caller is the app named in
+the manifest, so copying another app's manifest doesn't grant membership.
+
+The `signedManifest` string is ASCII and at most 16384 bytes in total. It is
+either:
+
+- a bare compact JWS, or
+- a JSON wrapper
+  `{"signedManifest":"<compact JWS>","timestamp":"<Base64 RFC 3161 TimeStampToken>"}`.
+  `timestamp` is optional and is standard padded Base64 of the DER
+  `TimeStampToken`.
+
+The wrapper and the payload JSON must not contain escape sequences or
+duplicate keys. Any other format, field or size is rejected.
+
+The compact JWS is `header.payload.signature`, each part unpadded Base64URL.
+
+- **Protected header:** exactly `{"alg":"RS256","x5c":[leaf, ...intermediates]}`.
+  Each `x5c` entry is standard padded Base64 DER. The leaf RSA key must be at
+  least 2048 bits.
+- **Payload:** UTF-8 JSON with exactly four string fields:
+
+  ```json
+  {
+    "version": "1.0",
+    "ownerPublisherId": "8wekyb3d8bbwe",
+    "clusterName": "Productivity",
+    "member": "Contoso.Mail_8wekyb3d8bbwe!App"
+  }
+  ```
+
+  - `version` is `"1.0"`.
+  - `ownerPublisherId` is the 13-character MSIX Publisher ID of the owner.
+  - `clusterName` is 1 to 46 ASCII characters valid in a single folder name.
+  - `member` is the Windows AUMID (`PackageFamilyName!PackageRelativeAppId`) of
+    the approved packaged host. The cluster owner can approve apps from other
+    publishers.
+
+## How WebView2 validates it
+
+1. Verify the RS256 signature over the original ASCII `header.payload`
+   segments, including the period, with the leaf certificate.
+2. Derive the Publisher ID from the leaf subject and require it to equal
+   `ownerPublisherId`. Validate the chain for code signing using Windows
+   machine trust.
+3. If a timestamp is present, its `TimeStampToken` must carry the SHA-256 of the
+   raw signature bytes. Validate the TSA, and validate the signer certificate at
+   the proven time. A supplied token that is invalid is rejected. Without a
+   timestamp, the signer is validated against current time.
+4. WebView2 rejects revoked certificates. If the device is offline and Windows
+   can't determine whether a certificate has been revoked, WebView2 admits
+   the app only if all other admission requirements are met.
+5. Require the calling app's AUMID to equal `member`.
+
+The owner ID and cluster name together identify the cluster, not the member
+list or certificate thumbprint. Renewing a certificate with the same subject
+preserves the cluster; changing the Publisher ID selects a different cluster.
+
+Admission controls which apps can create or join a cluster through WebView2.
+It doesn't protect files from other processes running as the same Windows
+user. Only share a browser with apps you trust.
+
+## Results and compatibility
+
+- **Lookup** returns a copy of the running cluster's options without launching
+  a browser or granting admission. If the cluster isn't running, the call
+  returns `S_OK` with null options (`null` in .NET).
+- **Invalid input:** Both APIs reject a plain cluster name or a null, empty,
+  oversized or malformed manifest with `E_INVALIDARG`.
+- **Admission denied** (bad signature, chain, timestamp or revocation, owner
+  mismatch, or caller isn't `member`) returns `E_ACCESSDENIED` and no
+  environment. Check the initial HRESULT and the completion HRESULT. In .NET,
+  handle the exception rather than checking the result status.
+- **Options mismatch** remains a separate result. If you retry with the
+  running cluster's options, pass your own signed manifest again.
+- **Older runtimes:** If admission isn't supported, the request fails.
+  WebView2 never retries with just the cluster name.
+
 # Examples
+
+Both examples use the calling app's signed manifest for lookup, creation,
+joining and any retry after an options mismatch.
 
 ## Win32 C++
 
 The example shows the recommended "Get, then create or join" flow: read the cluster's options
-for a well-known cluster name, reuse them if the cluster already exists, otherwise
+using your manifest, reuse them if the cluster already exists, otherwise
 offer your own; then create (which either establishes the cluster or attaches to one
 with matching options). On a mismatch, re-read the authoritative options and retry.
 
 ```cpp
-// A stable rendezvous name that all cooperating hosts agree on.
-constexpr PCWSTR kClusterName = L"Contoso.Shell.Default";
-
 // The first WebView2 Runtime version that supports cluster environments.
 constexpr PCWSTR kMinClusterRuntimeVersion = L"1.0.9999.0";
 
@@ -175,13 +222,12 @@ constexpr PCWSTR kMinClusterRuntimeVersion = L"1.0.9999.0";
 wil::com_ptr<ICoreWebView2ClusterEnvironmentOptions> BuildClusterOptions()
 {
     auto options = Microsoft::WRL::Make<CoreWebView2ClusterEnvironmentOptions>();
-    CHECK_FAILURE(options->put_ClusterName(kClusterName));
     CHECK_FAILURE(options->put_Language(L"en-US"));
     CHECK_FAILURE(options->put_AreBrowserExtensionsEnabled(FALSE));
     return options;
 }
 
-void AppWindow::CreateSharedEnvironment()
+void AppWindow::CreateSharedEnvironment(const std::wstring& signedManifest)
 {
     // Step 0 - check that the installed WebView2 Runtime is new enough to support
     // cluster environments. If it is not, use a private environment.
@@ -200,9 +246,10 @@ void AppWindow::CreateSharedEnvironment()
 
     // Step 1 - synchronously ask what options the cluster already uses. This call
     // does not start a browser process. `existing` is null when no cluster is
-    // running for this name.
+    // running for this manifest's owner and cluster name.
     wil::com_ptr<ICoreWebView2ClusterEnvironmentOptions> existing;
-    CHECK_FAILURE(GetCoreWebView2ClusterEnvironmentOptions(kClusterName, &existing));
+    CHECK_FAILURE(GetCoreWebView2ClusterEnvironmentOptions(
+        signedManifest.c_str(), &existing));
 
     // Step 2 - if a cluster already exists, decide whether its options are acceptable
     // before attaching; if not, use a private environment. Offer this host's options if
@@ -217,16 +264,17 @@ void AppWindow::CreateSharedEnvironment()
 
     // Step 3 - use the same create operation in either case: it establishes or attaches to a
     // cluster with matching options.
-    CreateSharedEnvironmentWithOptions(options.get());
+    CreateSharedEnvironmentWithOptions(signedManifest, options.get(), true);
 }
 
 void AppWindow::CreateSharedEnvironmentWithOptions(
-    ICoreWebView2ClusterEnvironmentOptions* options, bool allowRetry /* = true */)
+    const std::wstring& signedManifest,
+    ICoreWebView2ClusterEnvironmentOptions* options, bool allowRetry)
 {
     HRESULT hr = CreateOrJoinCoreWebView2ClusterEnvironment(
-        options,
+        signedManifest.c_str(), options,
         Microsoft::WRL::Callback<ICoreWebView2CreateOrJoinClusterEnvironmentCompletedHandler>(
-            [this](HRESULT errorCode,
+            [this, signedManifest, allowRetry](HRESULT errorCode,
                    ICoreWebView2ClusterEnvironmentCreateResult* result) -> HRESULT
             {
                 // A failing errorCode means the operation started but then failed
@@ -258,12 +306,12 @@ void AppWindow::CreateSharedEnvironmentWithOptions(
                     wil::com_ptr<ICoreWebView2ClusterEnvironmentOptions> authoritative;
                     if (allowRetry &&
                         SUCCEEDED(GetCoreWebView2ClusterEnvironmentOptions(
-                            kClusterName, &authoritative)) &&
+                            signedManifest.c_str(), &authoritative)) &&
                         authoritative &&
                         AcceptableForMe(authoritative.get()))
                     {
                         CreateSharedEnvironmentWithOptions(
-                            authoritative.get(), /*allowRetry=*/false);
+                            signedManifest, authoritative.get(), /*allowRetry=*/false);
                     }
                     else
                     {
@@ -300,9 +348,6 @@ void AppWindow::CreateSharedEnvironmentWithOptions(
 ## .NET/WinRT
 
 ```c#
-// A stable rendezvous name that all cooperating hosts agree on.
-const string SharedClusterName = "Contoso.Shell.Default";
-
 // The first WebView2 Runtime version that supports cluster environments.
 const string MinClusterRuntimeVersion = "1.0.9999.0";
 
@@ -310,13 +355,12 @@ CoreWebView2ClusterEnvironmentOptions BuildClusterOptions()
 {
     return new CoreWebView2ClusterEnvironmentOptions()
     {
-        ClusterName = SharedClusterName,
         Language = "en-US",
         AreBrowserExtensionsEnabled = false,
     };
 }
 
-async Task CreateSharedEnvironmentAsync()
+async Task CreateSharedEnvironmentAsync(string signedManifest)
 {
     // Step 0 - check that the installed WebView2 Runtime is new enough to support
     // cluster environments. If it is not, use a private environment. A missing
@@ -341,9 +385,9 @@ async Task CreateSharedEnvironmentAsync()
 
     // Step 1 - synchronously ask what options the cluster already uses. This call
     // does not start a browser process. `existing` is null when no cluster is
-    // running for this name.
+    // running for this manifest's owner and cluster name.
     CoreWebView2ClusterEnvironmentOptions existing =
-        CoreWebView2Environment.GetClusterEnvironmentOptions(SharedClusterName);
+        CoreWebView2Environment.GetClusterEnvironmentOptions(signedManifest);
 
     // Step 2 - if a cluster already exists, decide whether its options are
     // acceptable before attaching; if not, use a private environment. Offer this host's
@@ -357,10 +401,11 @@ async Task CreateSharedEnvironmentAsync()
 
     // Step 3 - use the same create operation in either case: it establishes or
     // attaches to a cluster with matching options.
-    await CreateSharedEnvironmentWithOptionsAsync(options);
+    await CreateSharedEnvironmentWithOptionsAsync(signedManifest, options);
 }
 
 async Task CreateSharedEnvironmentWithOptionsAsync(
+    string signedManifest,
     CoreWebView2ClusterEnvironmentOptions options, bool allowRetry = true)
 {
     // The expected outcomes, including this host not being able to use cluster
@@ -369,7 +414,8 @@ async Task CreateSharedEnvironmentWithOptionsAsync(
     // Runtime is installed) or started and then failed (for example, the browser
     // process could not be launched).
     CoreWebView2ClusterEnvironmentCreateResult result =
-        await CoreWebView2Environment.CreateOrJoinClusterEnvironmentAsync(options);
+        await CoreWebView2Environment.CreateOrJoinClusterEnvironmentAsync(
+            signedManifest, options);
 
     switch (result.Status)
     {
@@ -384,13 +430,13 @@ async Task CreateSharedEnvironmentWithOptionsAsync(
             // the authoritative options and retry once with them; if it still does
             // not work out, go private.
             CoreWebView2ClusterEnvironmentOptions authoritative =
-                CoreWebView2Environment.GetClusterEnvironmentOptions(SharedClusterName);
+                CoreWebView2Environment.GetClusterEnvironmentOptions(signedManifest);
             if (allowRetry &&
                 authoritative != null &&
                 AcceptableForMe(authoritative))
             {
                 await CreateSharedEnvironmentWithOptionsAsync(
-                    authoritative, allowRetry: false);
+                    signedManifest, authoritative, allowRetry: false);
             }
             else
             {
@@ -469,7 +515,7 @@ How the deletion is triggered depends on the installer technology:
   /// The shared cluster environment is ready, either freshly established or attached
   /// to an existing cluster with matching options.
   COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS_SUCCEEDED,
-  /// A cluster already exists for this `ClusterName` with different options. No environment is
+  /// The cluster is running with different options. No environment is
   /// provided; read the cluster's options with
   /// `GetCoreWebView2ClusterEnvironmentOptions` and retry, or use a private
   /// (non-shared) environment.
@@ -481,7 +527,7 @@ How the deletion is triggered depends on the installer technology:
 } COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS;
 
 /// Establishes or attaches to the shared WebView2 cluster environment identified
-/// by the `ClusterName` in `options`. If no cluster exists for the `ClusterName`, this establishes
+/// by the owner and cluster name in `signedManifest`. If no cluster exists, this establishes
 /// one and the caller's options become the cluster's options. If a cluster already
 /// exists and the caller's options match it, the caller attaches to it. The outcome
 /// is reported to `handler` as a `COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS`.
@@ -490,7 +536,8 @@ How the deletion is triggered depends on the installer technology:
 /// could start:
 ///   S_OK                                     -> started; `handler` will be invoked
 ///                                               with the result.
-///   E_INVALIDARG                             -> `options` or its `ClusterName` is invalid;
+///   E_INVALIDARG                             -> invalid `options` or `signedManifest`,
+///                                               including a plain name instead of a manifest;
 ///                                               `handler` is not invoked.
 ///   HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) -> no compatible WebView2 Runtime was
 ///                                               found; `handler` is not invoked.
@@ -505,7 +552,7 @@ How the deletion is triggered depends on the installer technology:
 ///
 /// `handler` is invoked on the thread that called this function (which must pump a
 /// message loop), the same delivery model as `CreateCoreWebView2EnvironmentWithOptions`.
-/// Concurrent calls for the same `ClusterName`, whether from this or another cooperating host,
+/// Concurrent calls by approved hosts for the same cluster
 /// are serialized: the first to establish the cluster fixes its options, and each
 /// later call either attaches (matching options) or reports
 /// `COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS_OPTIONS_MISMATCH`.
@@ -528,42 +575,27 @@ How the deletion is triggered depends on the installer technology:
 /// DPI awareness is incompatible with the running shared browser can fail when it creates
 /// a WebView rather than here.
 STDAPI CreateOrJoinCoreWebView2ClusterEnvironment(
+    [in] LPCWSTR signedManifest,
     [in] ICoreWebView2ClusterEnvironmentOptions* options,
     [in] ICoreWebView2CreateOrJoinClusterEnvironmentCompletedHandler* handler);
 
-/// Reads the options of the cluster identified by its `ClusterName` without creating or
-/// attaching to a cluster. A cluster exists only while its browser process is
-/// running. Returns `S_OK` and the cluster's options when a cluster is running for
-/// that `ClusterName`, or `S_OK` and `nullptr` `options` when no cluster is running for
-/// that `ClusterName`. Check `options` for `nullptr` rather than for a failing
-/// `HRESULT`. Returns `E_INVALIDARG` for an invalid `ClusterName`.
+/// Reads the options of the cluster identified by `signedManifest` without
+/// starting a browser or granting admission. Returns `S_OK` with the running
+/// cluster's options, or `S_OK` with `nullptr` if it isn't running.
+/// Returns `E_INVALIDARG` for a plain name or a missing or malformed manifest.
 ///
-/// The returned object is a detached snapshot of the cluster's options at the time
+/// The returned object is a copy of the cluster's options at the time
 /// of the call. Modifying it does not affect the running cluster; to change a
 /// cluster's options, all hosts must agree on the new set out of band.
 ///
 /// Also returns `S_OK` and `nullptr` `options` in hosts that cannot use cluster
 /// environments, such as a sandboxed AppContainer process (for example, a UWP app).
 STDAPI GetCoreWebView2ClusterEnvironmentOptions(
-    [in] LPCWSTR clusterName,
+    [in] LPCWSTR signedManifest,
     [out] ICoreWebView2ClusterEnvironmentOptions** options);
 
 /// Provides the options used to establish or attach to a shared cluster environment.
 interface ICoreWebView2ClusterEnvironmentOptions : IUnknown {
-  /// The name that identifies the cluster. All cooperating hosts use the same
-  /// value. Use a stable, descriptive name that your applications agree on in
-  /// advance. To avoid colliding with another application's cluster, include a name
-  /// you control, such as your company or product name, or a GUID. For example,
-  /// `"Contoso.Shell.Default"` or
-  /// `"{5E4A1C6E-9C7B-4C2B-8B1E-2F3A5D7C9E11}.Shell"`. Must not be `nullptr`
-  /// or empty. The `ClusterName` is case-insensitive, is limited to 128 characters,
-  /// and must be a valid file-system folder
-  /// name; otherwise the call fails with `E_INVALIDARG`. The returned string is
-  /// allocated with `CoTaskMemAlloc`; the caller must free it with `CoTaskMemFree`.
-  [propget] HRESULT ClusterName([out, retval] LPWSTR* value);
-  /// Sets the `ClusterName` property.
-  [propput] HRESULT ClusterName([in] LPCWSTR value);
-
   /// Specifies additional command-line switches to pass to the shared browser
   /// process. The default is an empty string. The returned string is allocated with
   /// `CoTaskMemAlloc`; the caller must free it with `CoTaskMemFree`.
@@ -595,13 +627,6 @@ interface ICoreWebView2ClusterEnvironmentOptions : IUnknown {
   [propget] HRESULT AreBrowserExtensionsEnabled([out, retval] BOOL* value);
   /// Sets the `AreBrowserExtensionsEnabled` property.
   [propput] HRESULT AreBrowserExtensionsEnabled([in] BOOL value);
-
-  /// When TRUE (the default), the Edge browser profile names used within the
-  /// cluster's shared user data folder are namespaced per host application, to
-  /// prevent accidental cross-app profile use. This is not a security boundary.
-  [propget] HRESULT PerHostProfileIsolation([out, retval] BOOL* value);
-  /// Sets the `PerHostProfileIsolation` property.
-  [propput] HRESULT PerHostProfileIsolation([in] BOOL value);
 
   /// The release channels the shared environment creation searches for, as a mask
   /// of one or more `COREWEBVIEW2_RELEASE_CHANNELS`. Because the browser process is
@@ -647,7 +672,7 @@ interface ICoreWebView2CreateOrJoinClusterEnvironmentCompletedHandler : IUnknown
   ///  * `COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS_SUCCEEDED` - `result.Environment`
   ///    is the shared cluster environment.
   ///  * `COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS_OPTIONS_MISMATCH` - a cluster
-  ///    already exists for this `ClusterName` with different options; `result.Environment`
+  ///    already exists with different options; `result.Environment`
   ///    is `nullptr`.
   ///  * `COREWEBVIEW2_CLUSTER_ENVIRONMENT_STATUS_NOT_SUPPORTED` - this host cannot
   ///    use cluster environments; `result.Environment` is `nullptr`.
@@ -655,7 +680,7 @@ interface ICoreWebView2CreateOrJoinClusterEnvironmentCompletedHandler : IUnknown
   /// When `errorCode` is a failing `HRESULT`, the operation started but then failed
   /// after start (for example, the browser process could not be launched), and
   /// `result` is `nullptr`. Failures detected before the operation starts, such as an
-  /// invalid `ClusterName` or a missing WebView2 Runtime, are reported through the synchronous
+  /// invalid `signedManifest` or a missing WebView2 Runtime, are reported through the synchronous
   /// return value of `CreateOrJoinCoreWebView2ClusterEnvironment` and do not invoke
   /// this handler.
   HRESULT Invoke(
@@ -676,8 +701,9 @@ AppContainer process such as a UWP app) is reported as
 minimal correct usage of this API does not require a `try`/`catch`. The method still
 throws when the operation cannot be started or fails after starting, for example when no
 compatible WebView2 Runtime is found, the same as `CreateAsync`.
-`GetClusterEnvironmentOptions` returns `null` when no cluster exists for the given
-`ClusterName`, matching the COM API, which returns `S_OK` with `nullptr` options.
+`GetClusterEnvironmentOptions` returns `null` when the cluster identified by
+`signedManifest` isn't running, matching `S_OK` with `nullptr` options in COM.
+Both methods require a signed manifest and throw for a plain cluster name.
 
 ```c#
 namespace Microsoft.Web.WebView2.Core
@@ -700,13 +726,11 @@ namespace Microsoft.Web.WebView2.Core
     {
         CoreWebView2ClusterEnvironmentOptions();
 
-        String ClusterName { get; set; };
         String AdditionalBrowserArguments { get; set; };
         String Language { get; set; };
         Boolean AllowSingleSignOnUsingOSPrimaryAccount { get; set; };
         Boolean EnableTrackingPrevention { get; set; };
         Boolean AreBrowserExtensionsEnabled { get; set; };
-        Boolean PerHostProfileIsolation { get; set; };
         CoreWebView2ReleaseChannels ReleaseChannels { get; set; };
         CoreWebView2ChannelSearchKind ChannelSearchKind { get; set; };
         IVector<CoreWebView2CustomSchemeRegistration> CustomSchemeRegistrations { get; };
@@ -716,20 +740,20 @@ namespace Microsoft.Web.WebView2.Core
     {
         // ...
 
-        // Establishes or attaches to the shared cluster identified by options.ClusterName.
+        // Establishes or attaches to the cluster identified by signedManifest.
         // The result's Status reports the outcome (Succeeded, OptionsMismatch or
         // NotSupported); Environment is non-null only when Status is Succeeded. A host
         // that cannot use cluster environments is reported as NotSupported rather than
         // as an exception. Throws when the operation cannot be started or fails after
         // starting, for example when no compatible WebView2 Runtime is found.
         static Windows.Foundation.IAsyncOperation<CoreWebView2ClusterEnvironmentCreateResult>
-            CreateOrJoinClusterEnvironmentAsync(CoreWebView2ClusterEnvironmentOptions options);
+            CreateOrJoinClusterEnvironmentAsync(
+                String signedManifest, CoreWebView2ClusterEnvironmentOptions options);
 
-        // Reads the options of the cluster identified by its ClusterName. Returns
-        // null when no cluster exists for that ClusterName, and also returns null in
-        // hosts that cannot use cluster environments.
+        // Reads the running cluster's options without granting admission.
+        // Returns null if the cluster isn't running or the host is unsupported.
         static CoreWebView2ClusterEnvironmentOptions GetClusterEnvironmentOptions(
-            String clusterName);
+            String signedManifest);
     }
 }
 ```
