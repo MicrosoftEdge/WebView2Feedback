@@ -1,6 +1,10 @@
 Shared WebView2 Cluster Environment
 ===
 
+> **Status:** draft, not ratified. [Admission with signed manifests](#admission-with-signed-manifests)
+> proposes manifest-taking additions to the name-based API below. The original
+> name-based signatures and examples are the old API and remain for comparison.
+
 # Background
 
 Today an application creates a WebView2 by calling
@@ -135,12 +139,13 @@ Because a cluster shares one browser process, environment-wide process diagnosti
 can expose frame names and last-committed URLs for frames owned by other hosts in the
 cluster. Cluster members must trust one another with this metadata.
 
-Joining a cluster is controlled only by the `ClusterName`. In this initial version there is no
+With the name-based API, joining a cluster is controlled only by the `ClusterName`. There is no
 authentication or admission control: any process running as the same user that supplies
 a matching `ClusterName` (and resolves the same runtime) attaches to the cluster, and matching
 `ClusterName` values are the only requirement to join. The runtime does not verify the identity
 of the joining host. Treat the `ClusterName` as a shared capability agreed among cooperating
-hosts, and do not use a cluster to share data across trust boundaries. The `ClusterName`
+hosts, and do not use a cluster to share data across trust boundaries. To require owner
+approval, see [Admission with signed manifests](#admission-with-signed-manifests). The `ClusterName`
 is not a security boundary: cluster folders can be enumerated under the per-user cluster
 root, so choosing a less predictable name does not provide a meaningful security benefit.
 
@@ -155,7 +160,167 @@ elevation among hosts is not supported and is not guaranteed to fail cleanly. Th
 mirrors the existing guidance against sharing a single user data folder across
 elevation with `CreateCoreWebView2EnvironmentWithOptions`.
 
+# Admission with signed manifests
+
+> **Status:** draft proposal for API review. It is not ratified.
+
+Knowing a cluster name lets an app find a cluster. It doesn't tell WebView2
+whether the cluster owner approved that app. This proposal adds an optional,
+separate pair of manifest-taking calls. The owner uses a code-signing
+certificate to approve each app individually. The name-based calls described
+above describe the original proposal. The revised API still accepts legacy
+names for unprotected clusters. A name alone cannot authorize a protected join.
+
+For example, Contoso approves its Mail and Calendar apps for `Productivity`.
+Either app can start the cluster. To add Tasks later, Contoso signs a manifest
+for Tasks and ships it with that app. Mail and Calendar don't need an update.
+Another publisher using the name `Productivity` gets a different cluster.
+
+## What you ship with each app
+
+Ship one signed manifest per approved app. It is not a secret and does not
+contain the signing key. WebView2 checks that the caller is the app named in
+the manifest, so copying another app's manifest doesn't grant membership.
+
+The `signedManifest` string is ASCII and at most 16384 bytes in total. It is
+either:
+
+- a bare compact JWS, or
+- a JSON wrapper
+  `{"signedManifest":"<compact JWS>","timestamp":"<Base64 RFC 3161 TimeStampToken>"}`.
+  `timestamp` is optional and is standard padded Base64 of the DER
+  `TimeStampToken`.
+
+The wrapper and the payload JSON must not contain escape sequences or
+duplicate keys. Any other format, field or size is rejected.
+
+The compact JWS is `header.payload.signature`, each part unpadded Base64URL.
+
+- **Protected header:** exactly `{"alg":"RS256","x5c":[leaf, ...intermediates]}`.
+  Each `x5c` entry is standard padded Base64 DER. The leaf RSA key must be at
+  least 2048 bits.
+- **Payload:** UTF-8 JSON with exactly four string fields:
+
+  ```json
+  {
+    "version": "2.0",
+    "ownerPublisherId": "8wekyb3d8bbwe",
+    "clusterName": "Productivity",
+    "member": "Contoso.Mail_8wekyb3d8bbwe!App"
+  }
+  ```
+
+  - `version` is `"2.0"`.
+  - `ownerPublisherId` is the 13-character MSIX Publisher ID of the owner.
+  - `clusterName` is 1 to 46 ASCII characters valid in a single folder name.
+  - `member` is the Windows AUMID (`PackageFamilyName!PackageRelativeAppId`) of
+    the approved packaged host. There is no separate member publisher field,
+    so the member needn't share the owner's publisher.
+
+## How WebView2 validates it
+
+1. Verify the RS256 signature over the original ASCII `header.payload`
+   segments, including the period, with the leaf certificate.
+2. Derive the Publisher ID from the leaf subject and require it to equal
+   `ownerPublisherId`. Validate the chain for code signing using Windows
+   machine trust.
+3. If a timestamp is present, its `TimeStampToken` must carry the SHA-256 of the
+   raw signature bytes. Validate the TSA, and validate the signer certificate at
+   the proven time. A supplied token that is invalid is rejected. Without a
+   timestamp, the signer is validated against current time.
+4. A revoked certificate is denied. If revocation status can't be checked
+   because the machine is offline, the unknown result is a soft failure: it
+   doesn't fail admission, and it doesn't excuse any other error above.
+5. Require the calling app's AUMID to equal `member`.
+
+The owner ID and cluster name together identify the cluster, not the member
+list or certificate thumbprint. Renewing a certificate with the same subject
+preserves the cluster; changing the Publisher ID selects a different cluster.
+
+Admission controls which apps can create or join through WebView2. It doesn't
+change profile isolation or protect files from other processes running as the
+same Windows user. Only share a browser with apps you trust.
+
+## Proposed API changes
+
+Pass `signedManifest` separately from the shared options. It identifies the
+cluster for both calls. For a signed request, the loader sets `options.ClusterName`
+to the owner-scoped cluster ID. Keep the original manifest for retries.
+Each app supplies its own manifest, even when reusing another app's options.
+The manifest is neither returned in the options nor compared as a shared setting.
+
+### Win32 C++
+
+```cpp
+STDAPI CreateOrJoinCoreWebView2ClusterEnvironment(
+    [in] LPCWSTR signedManifest,
+    [in] ICoreWebView2ClusterEnvironmentOptions* options,
+    [in] ICoreWebView2CreateOrJoinClusterEnvironmentCompletedHandler* handler);
+
+STDAPI GetCoreWebView2ClusterEnvironmentOptions(
+    [in] LPCWSTR signedManifest,
+    [out] ICoreWebView2ClusterEnvironmentOptions** options);
+```
+
+Both take the same arguments as the old calls, with `signedManifest` first
+(the old `clusterName` argument is replaced by it for lookup). The flow in
+[Examples](#examples) is unchanged; for instance:
+
+```cpp
+// manifest is the contents of the file shipped with this app.
+CHECK_FAILURE(GetCoreWebView2ClusterEnvironmentOptions(manifest.c_str(), &existing));
+HRESULT hr = CreateOrJoinCoreWebView2ClusterEnvironment(
+    manifest.c_str(), options.Get(), handler.Get());
+```
+
+### .NET and WinRT
+
+```idl
+static Windows.Foundation.IAsyncOperation<CoreWebView2ClusterEnvironmentCreateResult>
+    CreateOrJoinClusterEnvironmentAsync(
+        String signedManifest, CoreWebView2ClusterEnvironmentOptions options);
+
+static CoreWebView2ClusterEnvironmentOptions GetClusterEnvironmentOptions(
+    String signedManifest);
+```
+
+For example, in C# you can reuse the running cluster's options if they meet
+your app's requirements:
+
+```csharp
+var manifest = File.ReadAllText(manifestPath);
+var options = CoreWebView2Environment.GetClusterEnvironmentOptions(manifest)
+    ?? new CoreWebView2ClusterEnvironmentOptions();
+var result = await CoreWebView2Environment.CreateOrJoinClusterEnvironmentAsync(
+    manifest, options);
+```
+
+## Results and compatibility
+
+- **Lookup** reads a snapshot without launching a browser or authorizing a
+  join. No running cluster returns `S_OK` with null options (`null` in .NET).
+- **Invalid input** such as a null, empty, oversized or malformed manifest
+  returns `E_INVALIDARG`.
+- **Admission denied** (bad signature, chain, timestamp or revocation, owner
+  mismatch, or caller isn't `member`) returns `E_ACCESSDENIED` and no
+  environment. Check the initial HRESULT and the completion HRESULT. In .NET,
+  handle the exception rather than checking the result status.
+- **Options mismatch** remains a separate result. If you retry with the
+  running cluster's options, pass your own signed manifest again.
+- **Older SDKs and runtimes:** Name-only calls cannot join a protected cluster.
+  If the runtime doesn't support admission, the request must fail rather
+  than silently create or join an unprotected cluster.
+
+## Questions for API review
+
+- Should Win32 introduce a distinct export for the manifest-taking call to
+  preserve binary compatibility with callers of the two-argument function?
+- Should a non-empty `options.ClusterName` that differs from the manifest's
+  `clusterName` be rejected with `E_INVALIDARG` instead of overwritten?
+
 # Examples
+
+The examples use the old name-based API. For the signed-manifest variant, pass the manifest as shown in [Proposed API changes](#proposed-api-changes).
 
 ## Win32 C++
 
