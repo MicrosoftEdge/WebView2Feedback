@@ -1,10 +1,6 @@
 Shared WebView2 Cluster Environment
 ===
 
-> Creating a cluster, joining it, and reading its options all require a
-> [signed manifest](#admission-with-signed-manifests).
-> Neither API accepts a plain cluster name.
-
 # Background
 
 Today an application creates a WebView2 by calling
@@ -93,18 +89,6 @@ order), and the custom scheme registrations are the same in the same order. The
 release-channel options (`ReleaseChannels` and `ChannelSearchKind`) are part of this
 comparison, so a host requesting a different channel than the running cluster receives
 a mismatch. The per-app manifest is not a shared option.
-
-Profile isolation in a cluster is **anti-misuse, not a security boundary**. When
-`PerHostProfileIsolation` is TRUE (the default), the Edge browser profile names used
-within the cluster's shared user data folder are namespaced per host application, so
-two different host applications that use the same profile name do not accidentally end
-up sharing one profile. Here a "host application" is identified by its main executable
-file name (the same host identity WebView2 already derives to distinguish apps),
-compared case-insensitively. This is not a security boundary: it does not encrypt
-profile data or apply access control lists to it, the host identity is not
-authenticated, and applications that run from an executable with the same file name, or
-that deliberately use the same host identity and profile name, can still share a
-profile. Do not rely on it to isolate mutually distrusting code.
 
 Because a cluster shares one browser process, environment-wide process diagnostics
 can expose frame names and last-committed URLs for frames owned by other hosts in the
@@ -198,9 +182,9 @@ The owner ID and cluster name together identify the cluster, not the member
 list or certificate thumbprint. Renewing a certificate with the same subject
 preserves the cluster; changing the Publisher ID selects a different cluster.
 
-Admission controls which apps can create or join through WebView2. It doesn't
-change profile isolation or protect files from other processes running as the
-same Windows user. Only share a browser with apps you trust.
+Admission controls which apps can create or join a cluster through WebView2.
+It doesn't protect files from other processes running as the same Windows
+user. Only share a browser with apps you trust.
 
 ## Results and compatibility
 
@@ -644,13 +628,6 @@ interface ICoreWebView2ClusterEnvironmentOptions : IUnknown {
   /// Sets the `AreBrowserExtensionsEnabled` property.
   [propput] HRESULT AreBrowserExtensionsEnabled([in] BOOL value);
 
-  /// When TRUE (the default), the Edge browser profile names used within the
-  /// cluster's shared user data folder are namespaced per host application, to
-  /// prevent accidental cross-app profile use. This is not a security boundary.
-  [propget] HRESULT PerHostProfileIsolation([out, retval] BOOL* value);
-  /// Sets the `PerHostProfileIsolation` property.
-  [propput] HRESULT PerHostProfileIsolation([in] BOOL value);
-
   /// The release channels the shared environment creation searches for, as a mask
   /// of one or more `COREWEBVIEW2_RELEASE_CHANNELS`. Because the browser process is
   /// shared, this selects the channel of the shared browser. The default is a mask
@@ -754,7 +731,6 @@ namespace Microsoft.Web.WebView2.Core
         Boolean AllowSingleSignOnUsingOSPrimaryAccount { get; set; };
         Boolean EnableTrackingPrevention { get; set; };
         Boolean AreBrowserExtensionsEnabled { get; set; };
-        Boolean PerHostProfileIsolation { get; set; };
         CoreWebView2ReleaseChannels ReleaseChannels { get; set; };
         CoreWebView2ChannelSearchKind ChannelSearchKind { get; set; };
         IVector<CoreWebView2CustomSchemeRegistration> CustomSchemeRegistrations { get; };
